@@ -288,6 +288,24 @@ namespace LEQControlPanel
                 // yielding the UI thread with an empty ComboBox lets WPF render stale
                 // visuals, causing native access violations in wpfgfx_cor3.dll.
                 var devices = await _audioService.GetDevicesAsync();
+
+                // Auto-repair INF UTF-8-without-BOM mojibake endpoint names if detected
+                bool anyMojibakeRepaired = false;
+                foreach (var d in devices)
+                {
+                    if (!string.IsNullOrEmpty(d.Guid) && d.Name.Contains('?'))
+                    {
+                        if (_audioService.RepairInfMojibakeEndpointNames(d.Guid) > 0)
+                        {
+                            anyMojibakeRepaired = true;
+                        }
+                    }
+                }
+                if (anyMojibakeRepaired)
+                {
+                    devices = await _audioService.GetDevicesAsync();
+                }
+
                 _devices = devices.ToList();
 
                 // Now clear + repopulate atomically (no await between these operations)
@@ -1059,6 +1077,11 @@ namespace LEQControlPanel
             // Show pulsing loading bar under device dropdown
             StartDeviceLoadingBar();
 
+            // Back up endpoint names before reset so custom/fixed names survive PnP re-enumeration
+            var endpointBackups = !isVirtualCable
+                ? _audioService.BackupEndpointNames(device.Guid)
+                : Array.Empty<AudioService.EndpointNameBackup>();
+
             // Suspend COM callbacks — pnputil device operations trigger device state changes
             _deviceChangeNotifier?.Suspend();
             try
@@ -1210,6 +1233,21 @@ namespace LEQControlPanel
                             }
                             await Task.Delay(200);
                         }
+
+                        if (endpointBackups.Count > 0)
+                        {
+                            int restored = _audioService.RestoreEndpointNames(endpointBackups);
+                            if (restored > 0)
+                            {
+                                Log($"Preserved endpoint name(s) for {restored} audio endpoint(s).");
+                            }
+                        }
+
+                        int repairedAfterReset = _audioService.RepairInfMojibakeEndpointNames(device.Guid);
+                        if (repairedAfterReset > 0)
+                        {
+                            Log($"Repaired INF encoding for {repairedAfterReset} audio endpoint(s).");
+                        }
                     }
 
                     // Refresh the UI device list now that re-detection is complete
@@ -1262,6 +1300,15 @@ namespace LEQControlPanel
                             if (refreshedDevices.Any(d =>
                                 string.Equals(d.Guid, device.Guid, StringComparison.OrdinalIgnoreCase)))
                             {
+                                if (endpointBackups.Count > 0)
+                                {
+                                    int restored = _audioService.RestoreEndpointNames(endpointBackups);
+                                    if (restored > 0)
+                                    {
+                                        Log($"Preserved endpoint name(s) for {restored} audio endpoint(s).");
+                                        try { await RefreshDeviceListAsync(); } catch { }
+                                    }
+                                }
                                 StyledMessageBox.ShowInfo(
                                     "Device reset completed successfully.",
                                     "Reset Device");

@@ -8,6 +8,9 @@ using System.IO;
 using System.Linq;
 using System.Management.Automation;
 using System.Management.Automation.Runspaces;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using LEQControlPanel.Models;
@@ -25,6 +28,11 @@ internal sealed class AudioService
     /// Diagnostic output from the last Install-LEQRegistry call (PS output + errors).
     /// </summary>
     public string LastInstallDiagnostics => _lastInstallDiag;
+
+    static AudioService()
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+    }
 
     public AudioService()
     {
@@ -819,16 +827,6 @@ internal sealed class AudioService
                     $targetId = $instanceId
                 }
 
-                # Step 1.5: Delete friendly name so Windows regenerates the default on re-detection
-                $friendlyNameKey = '{a45c254e-df1c-4efd-8020-67d146a850e0},2'
-                if ($props -and $props.PSObject.Properties.Name -contains $friendlyNameKey) {
-                    try {
-                        Remove-ItemProperty -LiteralPath $propsPath -Name $friendlyNameKey -ErrorAction Stop
-                    } catch {
-                        # Non-fatal: device still gets reset even if rename fails
-                    }
-                }
-
                 # Step 2: Remove device and re-scan (more reliable than restart)
                 $removeResult = & pnputil /remove-device ""$targetId"" 2>&1
                 $removeExitCode = $LASTEXITCODE
@@ -1126,5 +1124,437 @@ internal sealed class AudioService
 
         using var reader = new StreamReader(stream);
         return reader.ReadToEnd();
+    }
+
+    internal sealed record EndpointNameBackup(string SubKeyPath, IReadOnlyDictionary<string, string> Values);
+
+    private static readonly string[] EndpointNamePropertyKeys =
+    {
+        "{a45c254e-df1c-4efd-8020-67d146a850e0},2",  // PKEY_Device_DeviceDesc (endpoint name)
+        "{b3f8fa53-0004-438e-9003-51a46e139bfc},6",  // PKEY_DeviceInterface_FriendlyName (adapter name)
+        "{a45c254e-df1c-4efd-8020-67d146a850e0},14"  // PKEY_Device_FriendlyName (composite name)
+    };
+
+    private const string AdapterPropKey = "{b3f8fa53-0004-438e-9003-51a46e139bfc},2";
+
+    private static string NormalizeAdapterInstanceId(string? rawAdapterPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawAdapterPath)) return string.Empty;
+        var strippedPrefix = Regex.Replace(rawAdapterPath, @"^\{[0-9]+\}\.", "");
+        return Regex.Replace(strippedPrefix, @"&MI_[0-9A-Fa-f]{2}", "", RegexOptions.IgnoreCase);
+    }
+
+    /// <summary>
+    /// Backs up endpoint name properties for the target device and any sibling endpoints
+    /// (both Render and Capture) sharing the same PnP adapter before a device reset.
+    /// </summary>
+    public IReadOnlyList<EndpointNameBackup> BackupEndpointNames(string deviceGuid)
+    {
+        var backups = new List<EndpointNameBackup>();
+        if (string.IsNullOrWhiteSpace(deviceGuid)) return backups;
+
+        const string audioRoot = @"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio";
+        string targetBaseId = string.Empty;
+
+        try
+        {
+            using var targetPropsKey = Registry.LocalMachine.OpenSubKey(
+                $@"{audioRoot}\Render\{deviceGuid}\Properties", false);
+            if (targetPropsKey != null)
+            {
+                targetBaseId = NormalizeAdapterInstanceId(targetPropsKey.GetValue(AdapterPropKey) as string);
+            }
+        }
+        catch
+        {
+            // Continue with GUID-only match
+        }
+
+        foreach (var flow in new[] { "Render", "Capture" })
+        {
+            try
+            {
+                using var flowKey = Registry.LocalMachine.OpenSubKey($@"{audioRoot}\{flow}", false);
+                if (flowKey == null) continue;
+
+                foreach (var epGuid in flowKey.GetSubKeyNames())
+                {
+                    var propsSubKeyPath = $@"{audioRoot}\{flow}\{epGuid}\Properties";
+                    try
+                    {
+                        using var propsKey = Registry.LocalMachine.OpenSubKey(propsSubKeyPath, false);
+                        if (propsKey == null) continue;
+
+                        bool isTarget = flow == "Render" &&
+                                        string.Equals(epGuid, deviceGuid, StringComparison.OrdinalIgnoreCase);
+
+                        if (!isTarget)
+                        {
+                            if (string.IsNullOrEmpty(targetBaseId)) continue;
+                            var epBaseId = NormalizeAdapterInstanceId(propsKey.GetValue(AdapterPropKey) as string);
+                            if (!string.Equals(epBaseId, targetBaseId, StringComparison.OrdinalIgnoreCase))
+                                continue;
+                        }
+
+                        var values = ReadEndpointNameValues(propsKey);
+                        if (values.Count > 0)
+                        {
+                            backups.Add(new EndpointNameBackup(propsSubKeyPath, values));
+                        }
+                    }
+                    catch
+                    {
+                        // Skip unreadable endpoint subkeys
+                    }
+                }
+            }
+            catch
+            {
+                // Skip unreadable flow keys
+            }
+        }
+
+        // Also back up DeviceClasses\...\Device Parameters\EP\* so USB replugs don't revert names from INF cache
+        if (!string.IsNullOrEmpty(targetBaseId))
+        {
+            const string ksCategoryAudio = @"SYSTEM\CurrentControlSet\Control\DeviceClasses\{6994ad04-93ef-11d0-a3cc-00a0c9223196}";
+            try
+            {
+                using var audioClassKey = Registry.LocalMachine.OpenSubKey(ksCategoryAudio, false);
+                if (audioClassKey != null)
+                {
+                    foreach (var dcName in audioClassKey.GetSubKeyNames())
+                    {
+                        var normalizedDc = NormalizeDeviceClassKeyName(dcName);
+                        if (!string.Equals(normalizedDc, targetBaseId, StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        var dcPath = $@"{ksCategoryAudio}\{dcName}";
+                        using var dcKey = Registry.LocalMachine.OpenSubKey(dcPath, false);
+                        if (dcKey == null) continue;
+
+                        foreach (var ifaceName in dcKey.GetSubKeyNames())
+                        {
+                            var epRootPath = $@"{dcPath}\{ifaceName}\Device Parameters\EP";
+                            using var epRootKey = Registry.LocalMachine.OpenSubKey(epRootPath, false);
+                            if (epRootKey == null) continue;
+
+                            foreach (var epIndex in epRootKey.GetSubKeyNames())
+                            {
+                                var epPath = $@"{epRootPath}\{epIndex}";
+                                try
+                                {
+                                    using var epKey = Registry.LocalMachine.OpenSubKey(epPath, false);
+                                    if (epKey == null) continue;
+
+                                    var values = ReadEndpointNameValues(epKey);
+                                    if (values.Count > 0)
+                                    {
+                                        backups.Add(new EndpointNameBackup(epPath, values));
+                                    }
+                                }
+                                catch
+                                {
+                                    // Skip unreadable EP subkeys
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Skip unreadable DeviceClasses key
+            }
+        }
+
+        return backups;
+    }
+
+    private static Dictionary<string, string> ReadEndpointNameValues(RegistryKey key)
+    {
+        var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var propKey in EndpointNamePropertyKeys)
+        {
+            if (key.GetValue(propKey) is string strVal && !string.IsNullOrEmpty(strVal))
+            {
+                values[propKey] = strVal;
+            }
+        }
+        return values;
+    }
+
+    private static string NormalizeDeviceClassKeyName(string dcSubKeyName)
+    {
+        if (string.IsNullOrWhiteSpace(dcSubKeyName)) return string.Empty;
+        var trimmed = Regex.Replace(dcSubKeyName, @"^##\?#", "");
+        trimmed = Regex.Replace(trimmed, @"#\{[0-9A-Fa-f-]+\}$", "");
+        return NormalizeAdapterInstanceId(trimmed.Replace('#', '\\'));
+    }
+
+    /// <summary>
+    /// Restores previously backed-up endpoint name properties in UTF-16LE after a device reset.
+    /// Uses KEY_SET_VALUE minimal access so writes succeed even on restrictive MMDevices ACLs.
+    /// </summary>
+    public int RestoreEndpointNames(IReadOnlyList<EndpointNameBackup>? backups)
+    {
+        if (backups == null || backups.Count == 0) return 0;
+
+        int restoredCount = 0;
+
+        foreach (var backup in backups)
+        {
+            try
+            {
+                using var checkKey = Registry.LocalMachine.OpenSubKey(backup.SubKeyPath, false);
+                if (checkKey == null) continue;
+
+                bool anyRestored = false;
+                foreach (var kvp in backup.Values)
+                {
+                    if (WriteRegistryStringMinimalAccess(backup.SubKeyPath, kvp.Key, kvp.Value))
+                    {
+                        anyRestored = true;
+                        continue;
+                    }
+
+                    try
+                    {
+                        using var writableKey = Registry.LocalMachine.OpenSubKey(backup.SubKeyPath, true);
+                        if (writableKey != null)
+                        {
+                            writableKey.SetValue(kvp.Key, kvp.Value, RegistryValueKind.String);
+                            anyRestored = true;
+                        }
+                    }
+                    catch
+                    {
+                        // Non-fatal: continue restoring remaining properties
+                    }
+                }
+
+                if (anyRestored)
+                {
+                    restoredCount++;
+                }
+            }
+            catch
+            {
+                // Skip failed endpoints
+            }
+        }
+
+        return restoredCount;
+    }
+
+    private const uint KEY_SET_VALUE = 0x0002;
+    private const uint REG_SZ = 1;
+    private static readonly IntPtr HKEY_LOCAL_MACHINE = new IntPtr(unchecked((int)0x80000002));
+
+    [DllImport("advapi32.dll", EntryPoint = "RegOpenKeyExW", CharSet = CharSet.Unicode)]
+    private static extern int RegOpenKeyEx(IntPtr hKey, string subKey, uint options, uint samDesired, out IntPtr phkResult);
+
+    [DllImport("advapi32.dll", EntryPoint = "RegSetValueExW", CharSet = CharSet.Unicode)]
+    private static extern int RegSetValueEx(IntPtr hKey, string lpValueName, int reserved, uint dwType, byte[] lpData, int cbData);
+
+    [DllImport("advapi32.dll")]
+    private static extern int RegCloseKey(IntPtr hKey);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetACP();
+
+    private static Encoding? GetSystemAnsiEncoding()
+    {
+        try
+        {
+            var acp = (int)GetACP();
+            if (acp <= 0 || acp == 65001) return null;
+            return Encoding.GetEncoding(acp);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string? GetInfFileNameForEndpoint(string deviceGuid)
+    {
+        if (string.IsNullOrWhiteSpace(deviceGuid)) return null;
+
+        try
+        {
+            using var propsKey = Registry.LocalMachine.OpenSubKey(
+                $@"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\{deviceGuid}\Properties", false);
+            var rawAdapter = propsKey?.GetValue(AdapterPropKey) as string;
+            if (string.IsNullOrWhiteSpace(rawAdapter)) return null;
+
+            var instanceId = Regex.Replace(rawAdapter, @"^\{[0-9]+\}\.", "");
+            using var enumKey = Registry.LocalMachine.OpenSubKey(
+                $@"SYSTEM\CurrentControlSet\Enum\{instanceId}", false);
+            var driverKeyName = enumKey?.GetValue("Driver") as string;
+            if (string.IsNullOrWhiteSpace(driverKeyName)) return null;
+
+            using var classKey = Registry.LocalMachine.OpenSubKey(
+                $@"SYSTEM\CurrentControlSet\Control\Class\{driverKeyName}", false);
+            return classKey?.GetValue("InfPath") as string;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Builds a lookup table mapping ANSI-misinterpreted strings back to their true UTF-8 values
+    /// when a driver INF file is encoded in UTF-8 without a BOM.
+    /// </summary>
+    internal static Dictionary<string, string> BuildInfMojibakeMap(string infFileName)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(infFileName)) return map;
+
+        var ansiEncoding = GetSystemAnsiEncoding();
+        if (ansiEncoding == null) return map;
+
+        var infPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+            "INF",
+            infFileName);
+        if (!File.Exists(infPath)) return map;
+
+        byte[] rawBytes;
+        try
+        {
+            rawBytes = File.ReadAllBytes(infPath);
+        }
+        catch
+        {
+            return map;
+        }
+
+        // Only applies to files WITHOUT a UTF-8/UTF-16 BOM
+        if (rawBytes.Length >= 2 &&
+            ((rawBytes[0] == 0xFF && rawBytes[1] == 0xFE) || (rawBytes[0] == 0xFE && rawBytes[1] == 0xFF)))
+            return map;
+        if (rawBytes.Length >= 3 && rawBytes[0] == 0xEF && rawBytes[1] == 0xBB && rawBytes[2] == 0xBF)
+            return map;
+
+        string content;
+        try
+        {
+            var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+            content = strictUtf8.GetString(rawBytes);
+        }
+        catch (DecoderFallbackException)
+        {
+            // Not valid UTF-8 (already ANSI)
+            return map;
+        }
+
+        var currentLcidHex = System.Globalization.CultureInfo.InstalledUICulture.LCID.ToString("X4");
+        var preferredSection = $"Strings.{currentLcidHex}";
+        var orderedEntries = new List<(bool IsPreferred, string Value)>();
+
+        bool inStringsSection = false;
+        bool isPreferredSection = false;
+
+        foreach (var rawLine in content.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0 || line.StartsWith(";")) continue;
+
+            if (line.StartsWith("[") && line.EndsWith("]"))
+            {
+                var section = line.Substring(1, line.Length - 2).Trim();
+                inStringsSection = section.Equals("Strings", StringComparison.OrdinalIgnoreCase) ||
+                                   section.StartsWith("Strings.", StringComparison.OrdinalIgnoreCase);
+                isPreferredSection = section.Equals(preferredSection, StringComparison.OrdinalIgnoreCase);
+                continue;
+            }
+
+            if (!inStringsSection) continue;
+
+            int eqIdx = line.IndexOf('=');
+            if (eqIdx <= 0) continue;
+
+            var valPart = line.Substring(eqIdx + 1).Trim();
+            if (valPart.Length >= 2 && valPart.StartsWith("\"") && valPart.EndsWith("\""))
+            {
+                valPart = valPart.Substring(1, valPart.Length - 2);
+            }
+
+            if (string.IsNullOrEmpty(valPart) || !valPart.Any(c => c > 0x7F))
+                continue;
+
+            orderedEntries.Add((isPreferredSection, valPart));
+        }
+
+        // Process preferred locale section first so its strings take priority on collisions
+        foreach (var entry in orderedEntries.OrderByDescending(e => e.IsPreferred))
+        {
+            var utf8Bytes = Encoding.UTF8.GetBytes(entry.Value);
+            var mojibake = ansiEncoding.GetString(utf8Bytes);
+            if (!string.Equals(mojibake, entry.Value, StringComparison.Ordinal))
+            {
+                map.TryAdd(mojibake, entry.Value);
+            }
+        }
+
+        return map;
+    }
+
+    /// <summary>
+    /// Detects if a device's driver INF is UTF-8 without BOM and repairs any mojibake endpoint names
+    /// in both MMDevices and DeviceClasses\...\Device Parameters\EP\*.
+    /// </summary>
+    public int RepairInfMojibakeEndpointNames(string deviceGuid)
+    {
+        if (string.IsNullOrWhiteSpace(deviceGuid)) return 0;
+
+        var infFileName = GetInfFileNameForEndpoint(deviceGuid);
+        if (string.IsNullOrEmpty(infFileName)) return 0;
+
+        var mojibakeMap = BuildInfMojibakeMap(infFileName);
+        if (mojibakeMap.Count == 0) return 0;
+
+        var currentEntries = BackupEndpointNames(deviceGuid);
+        var toRepair = new List<EndpointNameBackup>();
+
+        foreach (var entry in currentEntries)
+        {
+            var fixedValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kvp in entry.Values)
+            {
+                if (mojibakeMap.TryGetValue(kvp.Value, out var trueValue))
+                {
+                    fixedValues[kvp.Key] = trueValue;
+                }
+            }
+
+            if (fixedValues.Count > 0)
+            {
+                toRepair.Add(new EndpointNameBackup(entry.SubKeyPath, fixedValues));
+            }
+        }
+
+        return toRepair.Count > 0 ? RestoreEndpointNames(toRepair) : 0;
+    }
+
+    private static bool WriteRegistryStringMinimalAccess(string subKeyPath, string valueName, string value)
+    {
+        if (RegOpenKeyEx(HKEY_LOCAL_MACHINE, subKeyPath, 0, KEY_SET_VALUE, out var hKey) != 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            var data = Encoding.Unicode.GetBytes(value + "\0");
+            return RegSetValueEx(hKey, valueName, 0, REG_SZ, data, data.Length) == 0;
+        }
+        finally
+        {
+            RegCloseKey(hKey);
+        }
     }
 }
