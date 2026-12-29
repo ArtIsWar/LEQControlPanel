@@ -49,7 +49,7 @@
                     Padding="12"
                     Margin="0,0,0,15">
                 <TextBlock TextWrapping="Wrap" Foreground="{StaticResource Brush_ForegroundMuted}" FontSize="13" LineHeight="20">
-                    <Run>Resetting removes this device from Windows and re-detects it. This restores the default device name but may require driver reinstallation on some hardware.</Run>
+                    <Run>Resetting removes this device from Windows and re-detects it. Existing endpoint names will be preserved, but some hardware may require driver reinstallation.</Run>
                     <LineBreak/><LineBreak/>
                     <Run>Continue with caution.</Run>
                 </TextBlock>
